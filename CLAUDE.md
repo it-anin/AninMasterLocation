@@ -327,9 +327,15 @@ npm run import:locations        # เขียน item_locations
 
 ## คำสั่ง
 
+API กลางสำหรับโปรเจ็กต์อื่น (GET + Bearer key, backend-to-backend):
+ดูขั้นตอนตั้งแต่ติดตั้ง ตั้งค่า env ทดสอบ ไปจนถึง Vercel ที่ [docs/location-api.md](docs/location-api.md)
+API อ่าน `anin_loc.v_barcode_lookup` เท่านั้น ไม่ใช้ service-role key และไม่เปลี่ยน RLS เดิม
+
 ```bash
 npm run dev                   # dev server — ?android=1 เพื่อดูโหมด PDA
 npm run build                 # type-check + build
+npm run dev:api               # local API พอร์ต 3001 (แยกจาก Vite)
+npm run test:api              # API tests ด้วยข้อมูลจำลอง ไม่แตะ DB จริง
 npm run import                # นำเข้า catalog (items + barcodes)
 npm run import:dry            # ตรวจ catalog อย่างเดียว
 npm run import:locations      # นำเข้าตำแหน่ง
