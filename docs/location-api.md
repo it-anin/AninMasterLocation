@@ -187,12 +187,36 @@ if (!response.ok) {
 console.log(result.data.location);
 ```
 
+ตัวอย่างการดึงหลาย SKU พร้อมกัน (สูงสุด 1,000 SKU ต่อครั้ง — เช่น ตอนอัปโหลด Picklist ใน `WH-Branch`):
+
+```js
+const response = await fetch('https://anin-masterlocation.vercel.app/api/locations', {
+  method: 'POST',
+  headers: {
+    Authorization: `Bearer ${process.env.ANIN_LOCATION_API_KEY}`,
+    'Content-Type': 'application/json',
+  },
+  body: JSON.stringify({ skus: ['700066', '700583', 'S00126'] }),
+  signal: AbortSignal.timeout(12000),
+});
+const result = await response.json();
+
+if (!response.ok) {
+  // 503 = ฐานข้อมูลไม่พร้อม ห้ามตีความเป็นไม่มีตำแหน่ง
+  throw new Error(`Location API ${response.status}: ${result.error.code}`);
+}
+
+console.log(result.data.locations['700066']?.location ?? null);
+```
+
 ตั้ง `ANIN_LOCATION_API_KEY` บน **backend ของโปรเจ็กต์ที่เรียก** ให้ตรงกับ key ของโปรเจ็กต์นั้น
 ไม่ต้องส่ง Supabase key ให้โปรเจ็กต์อื่น
 API นี้ออกแบบสำหรับ backend-to-backend และไม่เปิด CORS สำหรับการเรียกตรงจากเบราว์เซอร์
 หากระบบอื่นเป็นเว็บ ให้หน้าเว็บเรียก backend ของตัวเอง แล้ว backend จึงเรียก API นี้
 
 ## รูปแบบผลลัพธ์
+
+### 1. ค้นรายตัว (`GET /api/locations?sku=...` หรือ `?barcode=...`)
 
 ตัวอย่างสมมติ (ตำแหน่งจริงเปลี่ยนได้):
 
@@ -210,8 +234,30 @@ API นี้ออกแบบสำหรับ backend-to-backend และ�
 }
 ```
 
+### 2. ค้นหลาย SKU พร้อมกัน (`POST /api/locations`)
+
+ส่ง JSON `{ "skus": ["700066", "700583"] }` (1–1,000 รายการ, ทุกตัวต้องเป็น string เพื่อรักษาเลข 0 นำหน้า) — API อ่านจาก `anin_loc.item_locations` ด้วย `GET` แบบแบ่งชุดอัตโนมัติ (อ่านอย่างเดียวเหมือน `GET`):
+
+```json
+{
+  "data": {
+    "locations": {
+      "700066": {
+        "sku": "700066",
+        "location": "A31",
+        "zone": "A",
+        "shelf": 3,
+        "level": 1,
+        "updatedAt": "2026-11-09T00:00:00Z"
+      },
+      "700583": null
+    }
+  }
+}
+```
+
 - `sku` และ `name` เป็น string; รหัสสินค้าไม่ถูกแปลงเป็นตัวเลข
-- `location` เป็นตำแหน่งต้นฉบับ หรือ `null` ถ้ายังไม่มีตำแหน่ง
+- `location` เป็นตำแหน่งต้นฉบับ หรือ `null` ถ้ายังไม่มีตำแหน่ง (ในโหมด `POST` รายการที่ยังไม่มีตำแหน่งใน `item_locations` จะคืนค่าเป็น `null` ใต้คีย์ SKU นั้น ไม่คืน `404`)
 - `zone` เป็น string/null, `shelf` และ `level` เป็น integer/null
   อ่านจากคอลัมน์ที่ฐานข้อมูลแยกไว้ ไม่แยกรหัสใหม่ซ้ำใน API
   `shelf` = เชลฟ์ (`aisle` ใน DB), `level` = ชั้นนับจากล่าง (`slot` ใน DB)
@@ -233,11 +279,13 @@ API นี้ออกแบบสำหรับ backend-to-backend และ�
 
 | HTTP | code | ความหมาย/การแก้ไข |
 |---|---|---|
-| 200 | — | พบสินค้า รวมกรณียังไม่มีตำแหน่ง |
-| 400 | `INVALID_QUERY` | ส่ง barcode หรือ sku เพียงหนึ่งค่า; ไม่ส่ง parameter อื่น |
+| 200 | — | พบข้อมูล (โหมด `GET`: พบสินค้าแม้ยังไม่มีตำแหน่ง · โหมด `POST`: คืน map ครบทุก SKU ที่ขอ) |
+| 400 | `INVALID_QUERY` | โหมด `GET` ส่ง barcode หรือ sku เพียงหนึ่งค่า; โหมด `POST` ห้ามส่ง query parameter |
+| 400 | `INVALID_BODY` | โหมด `POST` ต้องส่ง JSON object `{ "skus": [...] }` เป็น string array 1–1,000 รายการ |
 | 401 | `UNAUTHORIZED` | ตรวจ Bearer header และ key ของโปรเจ็กต์ |
-| 404 | `NOT_FOUND` | ไม่พบสินค้าใน view; ไม่ใช่ฐานข้อมูลล่ม |
-| 405 | `METHOD_NOT_ALLOWED` | ใช้ GET เท่านั้น |
+| 404 | `NOT_FOUND` | ไม่พบสินค้าใน view (โหมด `GET`); ไม่ใช่ฐานข้อมูลล่ม |
+| 405 | `METHOD_NOT_ALLOWED` | รองรับเฉพาะ `GET` และ `POST` |
+| 413 | `PAYLOAD_TOO_LARGE` | ขนาด JSON body เกิน 128 KB |
 | 503 | `API_NOT_CONFIGURED` | env ขาด/ไม่ถูกต้อง รวม JSON key ผิดหรือ key ซ้ำ |
 | 503 | `UPSTREAM_UNAVAILABLE` | Supabase ปฏิเสธ/ขาดสิทธิ์/ตอบผิดรูปแบบ/ติดต่อไม่ได้/เกิน 8 วินาที |
 
@@ -258,7 +306,7 @@ API จำกัดรูปแบบคำขอและเวลาเชื�
 
 ## ขอบเขตสิทธิ์ฐานข้อมูลและสถานะการทดสอบ
 
-**Endpoint นี้อ่านอย่างเดียว** เพราะโค้ดส่งได้เฉพาะ GET ไป view ที่กำหนดตายตัว
+**Endpoint นี้อ่านอย่างเดียว** เพราะโค้ดส่งได้เฉพาะ `GET` ไปยัง `v_barcode_lookup` และ `item_locations` ใน `anin_loc` ที่กำหนดตายตัว (แม้ฝั่งผู้เรียกจะใช้ `POST` สำหรับ batch lookup ก็ไม่เคยส่งคำสั่งเขียนไป Supabase)
 แต่ไม่ได้เปลี่ยน anon key ให้กลายเป็น credential อ่านอย่างเดียว:
 RLS ของเว็บเดิมอนุญาต anon เขียนบางตารางใน `anin_loc` อยู่แล้ว
 API key ป้องกัน endpoint ใหม่ ไม่ได้ปิดการเข้าถึง Supabase โดยตรงที่เว็บเดิมใช้อยู่

@@ -103,12 +103,12 @@ test('missing, malformed and wrong credentials are denied before any database re
   assert.equal(calls.length, 0);
 });
 
-test('all write methods, preflight and HEAD are rejected', async t => {
+test('unsupported methods, preflight and HEAD are rejected', async t => {
   const { request, calls } = await api(t);
-  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']) {
+  for (const method of ['PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']) {
     const response = await request('?sku=900157', { method });
     assert.equal(response.status, 405);
-    assert.equal(response.headers.get('allow'), 'GET');
+    assert.equal(response.headers.get('allow'), 'GET, POST');
     if (method !== 'HEAD') assert.equal((await response.json()).error.code, 'METHOD_NOT_ALLOWED');
   }
   assert.equal(calls.length, 0);
@@ -244,4 +244,183 @@ test('slow upstream requests are aborted and return a recoverable error', async 
   const response = await request();
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error.code, 'UPSTREAM_UNAVAILABLE');
+});
+
+test('POST bulk lookup returns exact SKU map from item_locations with GET upstream only', async t => {
+  const bulkRows = [
+    {
+      item_id: '000123', location: 'A31', zone: 'A', aisle: 3, slot: 1,
+      updated_at: '2026-11-09T00:00:00Z', updated_by: 'secret-staff',
+    },
+    {
+      item_id: 'S00126', location: 'COOL', zone: null, aisle: null, slot: null,
+      updated_at: '2026-11-09T01:00:00Z',
+    },
+    {
+      item_id: 'UNREQUESTED', location: 'Z99', zone: 'Z', aisle: 9, slot: 9,
+      updated_at: '2026-11-09T02:00:00Z',
+    },
+  ];
+  const calls = [];
+  const { request } = await api(t, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url: new URL(url), init });
+      return Response.json(bulkRows);
+    },
+  });
+  const response = await request('', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${KEY_A}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skus: [' 000123 ', 'S00126', '700583', '000123'] }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  assert.equal(response.headers.get('vercel-cdn-cache-control'), 'no-store');
+  assert.equal(response.headers.get('access-control-allow-origin'), null);
+  assert.deepEqual(await response.json(), {
+    data: {
+      locations: {
+        '000123': {
+          sku: '000123', location: 'A31', zone: 'A', shelf: 3, level: 1,
+          updatedAt: '2026-11-09T00:00:00Z',
+        },
+        S00126: {
+          sku: 'S00126', location: 'COOL', zone: null, shelf: null, level: null,
+          updatedAt: '2026-11-09T01:00:00Z',
+        },
+        '700583': null,
+      },
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url.pathname, '/rest/v1/item_locations');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.headers['Accept-Profile'], 'anin_loc');
+  assert.equal(calls[0].url.searchParams.get('item_id'), 'in.("000123","S00126","700583")');
+});
+
+test('POST bulk lookup chunks large SKU lists and escapes PostgREST reserved characters', async t => {
+  const calls = [];
+  const { request } = await api(t, {
+    bulkChunkSize: 2,
+    fetchImpl: async (url, init) => {
+      const parsed = new URL(url);
+      calls.push({ url: parsed, init });
+      const filter = parsed.searchParams.get('item_id');
+      if (filter.includes('700066')) {
+        return Response.json([
+          { item_id: '700066', location: 'A31', zone: 'A', aisle: 3, slot: 1, updated_at: '2026-11-09T00:00:00Z' },
+        ]);
+      }
+      return Response.json([
+        { item_id: 'A,"B\\C', location: 'B12', zone: 'B', aisle: 1, slot: 2, updated_at: '2026-11-09T00:00:00Z' },
+      ]);
+    },
+  });
+  const response = await request('', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${KEY_B}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skus: ['700066', '700583', 'A,"B\\C'] }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url.searchParams.get('item_id'), 'in.("700066","700583")');
+  assert.equal(calls[1].url.searchParams.get('item_id'), 'in.("A,\\"B\\\\C")');
+  const payload = await response.json();
+  assert.equal(payload.data.locations['700066'].location, 'A31');
+  assert.equal(payload.data.locations['700583'], null);
+  assert.equal(payload.data.locations['A,"B\\C'].location, 'B12');
+});
+
+test('POST bulk lookup validates query params, body shape, limits, and auth before reaching Supabase', async t => {
+  const { request, calls } = await api(t);
+  const withQuery = await request('?sku=700066', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${KEY_A}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skus: ['700066'] }),
+  });
+  assert.equal(withQuery.status, 400);
+  assert.equal((await withQuery.json()).error.code, 'INVALID_QUERY');
+
+  const invalidBodies = [
+    '',
+    '{bad json',
+    'null',
+    '[]',
+    '{}',
+    JSON.stringify({ skus: [] }),
+    JSON.stringify({ skus: ['700066'], extra: true }),
+    JSON.stringify({ skus: [700066] }),
+    JSON.stringify({ skus: ['   '] }),
+    JSON.stringify({ skus: ['ok', 'bad\u0000sku'] }),
+    JSON.stringify({ skus: ['x'.repeat(257)] }),
+    JSON.stringify({ skus: Array.from({ length: 1001 }, (_, i) => `SKU-${i}`) }),
+  ];
+  for (const body of invalidBodies) {
+    const res = await request('', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${KEY_A}`, 'Content-Type': 'application/json' },
+      body,
+    });
+    assert.equal(res.status, 400, body.slice(0, 60));
+    assert.equal((await res.json()).error.code, 'INVALID_BODY');
+  }
+
+  const tooLarge = await request('', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${KEY_A}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skus: Array.from({ length: 800 }, (_, i) => `${i}-${'a'.repeat(200)}`) }),
+  });
+  assert.equal(tooLarge.status, 413);
+  assert.equal((await tooLarge.json()).error.code, 'PAYLOAD_TOO_LARGE');
+
+  const unauth = await request('', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skus: ['700066'] }),
+  });
+  assert.equal(unauth.status, 401);
+  assert.equal(calls.length, 0);
+});
+
+test('POST bulk lookup handles Vercel pre-parsed req.body and sanitizes upstream errors', async () => {
+  const handler = createLocationsHandler({
+    env: ENV,
+    fetchImpl: async () => Response.json([
+      { item_id: '700066', location: 'A31', zone: 'A', aisle: 3, slot: 1, updated_at: '2026-11-09T00:00:00Z' },
+    ]),
+  });
+  const headers = {};
+  let statusCode = 0;
+  let body = '';
+  const res = {
+    setHeader(k, v) { headers[k.toLowerCase()] = v; },
+    set statusCode(code) { statusCode = code; },
+    get statusCode() { return statusCode; },
+    end(chunk) { body = String(chunk || ''); },
+  };
+  await handler({
+    method: 'POST',
+    url: '/api/locations',
+    headers: { authorization: `Bearer ${KEY_A}` },
+    body: { skus: ['700066', '700583'] },
+  }, res);
+  assert.equal(statusCode, 200);
+  assert.equal(JSON.parse(body).data.locations['700066'].location, 'A31');
+  assert.equal(JSON.parse(body).data.locations['700583'], null);
+
+  const failingHandler = createLocationsHandler({
+    env: ENV,
+    fetchImpl: async () => new Response('db down', { status: 500 }),
+  });
+  statusCode = 0;
+  body = '';
+  await failingHandler({
+    method: 'POST',
+    url: '/api/locations',
+    headers: { authorization: `Bearer ${KEY_A}` },
+    body: { skus: ['700066'] },
+  }, res);
+  assert.equal(statusCode, 503);
+  assert.equal(JSON.parse(body).error.code, 'UPSTREAM_UNAVAILABLE');
 });
